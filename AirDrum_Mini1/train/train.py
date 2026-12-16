@@ -141,7 +141,7 @@ def main():
     target=max(np.bincount(ty)); ids=np.concatenate([rng.choice(np.flatnonzero(ty==i),target,replace=np.sum(ty==i)<target) for i in range(len(labels))]); rng.shuffle(ids)
     scaler=StandardScaler().fit(tr); x=scaler.transform(tr[ids]); y=ty[ids]; testx=scaler.transform(te)
     nn_in=tr.shape[1]
-    h1,h2=(48,24) if spatial else (32,16)
+    h1,h2=(64,32) if spatial else (32,16)
     if a.backend=='tensorflow':
         import tensorflow as tf
         tf.keras.utils.set_random_seed(42)
