@@ -6,6 +6,16 @@
 #define RADIUS 8
 #define COOLDOWN 60
 
+static inline void ad_quat_to_rot6(const float q[4], float r6[6]) {
+    float w = q[0], x = q[1], y = q[2], z = q[3];
+    r6[0] = 1.f - 2.f * (y*y + z*z);
+    r6[1] = 2.f * (x*y + w*z);
+    r6[2] = 2.f * (x*z - w*y);
+    r6[3] = 2.f * (x*z + w*y);
+    r6[4] = 2.f * (y*z - w*x);
+    r6[5] = 1.f - 2.f * (x*x + y*y);
+}
+
 static inline void ad_features(const float w[WN][10], float f[NN_IN]) {
     for (int b = 0; b < 4; b++) {
         for (int j = 0; j < 6; j++) {
@@ -32,18 +42,19 @@ static inline void ad_features(const float w[WN][10], float f[NN_IN]) {
         f[36 + j] = sqrtf(var / WN);
     }
 #if defined(NN_SPATIAL) && NN_SPATIAL
-    float sc = w[CENTER][6] < 0.f ? -1.f : 1.f;
-    float s0 = w[0][6] < 0.f ? -1.f : 1.f;
-    float s1 = w[WN - 1][6] < 0.f ? -1.f : 1.f;
-    for (int k = 0; k < 4; k++) {
-        float qsum = 0.f;
-        for (int i = 0; i < WN; i++) {
-            float si = w[i][6] < 0.f ? -1.f : 1.f;
-            qsum += si * w[i][6 + k];
-        }
-        f[42 + k] = sc * w[CENTER][6 + k];
-        f[46 + k] = qsum / WN;
-        f[50 + k] = s1 * w[WN - 1][6 + k] - s0 * w[0][6 + k];
+    float rc[6], r0[6], r1[6], rsum[6] = {0};
+    ad_quat_to_rot6(&w[CENTER][6], rc);
+    ad_quat_to_rot6(&w[0][6], r0);
+    ad_quat_to_rot6(&w[WN - 1][6], r1);
+    for (int i = 0; i < WN; i++) {
+        float ri[6];
+        ad_quat_to_rot6(&w[i][6], ri);
+        for (int k = 0; k < 6; k++) rsum[k] += ri[k];
+    }
+    for (int k = 0; k < 6; k++) {
+        f[42 + k] = rc[k];
+        f[48 + k] = rsum[k] / WN;
+        f[54 + k] = r1[k] - r0[k];
     }
 #endif
 }

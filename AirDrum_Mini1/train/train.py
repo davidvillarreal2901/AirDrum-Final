@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Train a small neural network from Motion Lab recordings (RAW + calibrated 3D orientation), export exact float weights."""
-import argparse, csv, json, math, pathlib, sys
+"""Train a small neural network from Motion Lab recordings (RAW + body-referenced 3D orientation), export exact float weights."""
+import argparse, csv, json, pathlib, sys
 import numpy as np
 from sklearn.neural_network import MLPClassifier
 from sklearn.metrics import classification_report, confusion_matrix
@@ -12,35 +12,26 @@ QUAT=['qw','qx','qy','qz']
 N=48; CENTER=31; RADIUS=8; COOLDOWN=60; MAX_STEP=5
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 
-def qmul(q,r):
-    # Vectorized or 1D quaternion product (w, x, y, z).
+def quat_to_rot6(q):
+    """Map unit quaternion(s) qrel=(w,x,y,z) to continuous 6D rotation (stick X-axis + wrist Z-axis).
+    Invariant to q vs -q double-cover and wrap-free across +/-180 deg yaw."""
     w,x,y,z=q[...,0],q[...,1],q[...,2],q[...,3]
-    a,b,c,d=r[...,0],r[...,1],r[...,2],r[...,3]
-    out=np.stack([w*a-x*b-y*c-z*d, w*b+x*a+y*d-z*c, w*c-x*d+y*a+z*b, w*d+x*c-y*b+z*a], axis=-1)
-    n=np.linalg.norm(out,axis=-1,keepdims=True)
-    return np.where(n>1e-12, out/n, np.array([1.,0.,0.,0.]))
-
-def q_yaw_rad(q):
-    w,x,y,z=q[...,0],q[...,1],q[...,2],q[...,3]
-    return np.arctan2(2.0*(w*z+x*y), 1.0-2.0*(y*y+z*z))
-
-def rotate_world_yaw(seg, delta_rad):
-    out=seg.copy()
-    qz=np.array([math.cos(0.5*delta_rad), 0.0, 0.0, math.sin(0.5*delta_rad)], dtype=np.float64)
-    q=qmul(qz, out[:,6:10])
-    q=np.where(q[:,:1]<0.0, -q, q)
-    out[:,6:10]=q
-    return out
+    vx=1.0-2.0*(y*y+z*z)
+    vy=2.0*(x*y+w*z)
+    vz=2.0*(x*z-w*y)
+    nx=2.0*(x*z+w*y)
+    ny=2.0*(y*z-w*x)
+    nz=1.0-2.0*(x*x+y*y)
+    return np.stack([vx,vy,vz,nx,ny,nz], axis=-1)
 
 def features(w, spatial=True):
     x=np.asarray(w[:,:6],dtype=np.float64)/32768.0
     f_raw=np.concatenate([x.reshape(4,12,6).mean(axis=1).ravel(),x.min(axis=0),x.max(axis=0),x.std(axis=0)])
     if not spatial:
         return f_raw
-    q=np.asarray(w[:,6:10],dtype=np.float64)
-    q=np.where(q[:,:1]<0.0, -q, q)
-    f_q=np.concatenate([q[CENTER], q.mean(axis=0), q[-1]-q[0]])
-    return np.concatenate([f_raw, f_q])
+    r6=quat_to_rot6(np.asarray(w[:,6:10],dtype=np.float64))
+    f_sp=np.concatenate([r6[CENTER], r6.mean(axis=0), r6[-1]-r6[0]])
+    return np.concatenate([f_raw, f_sp])
 
 def energy(w): return np.linalg.norm(w[:,3:6]*0.070,axis=1)
 
@@ -48,7 +39,6 @@ def load(path):
     meta_path=path.with_suffix('.json')
     meta=json.loads(meta_path.read_text()) if meta_path.exists() else {}
     if meta.get('demo'): raise ValueError('demo sintetica')
-    ref=np.asarray(meta.get('reference_quaternion',[1.,0.,0.,0.]),dtype=np.float64)
     with path.open(newline='') as f: rows=list(csv.DictReader(f))
     if not rows: raise ValueError('CSV vacio')
     labels={r['label'] for r in rows}
@@ -58,8 +48,9 @@ def load(path):
     for r in rows:
         raw=np.array([int(r[k]) for k in RAW],dtype=np.float64)
         qrel=np.array([float(r[k]) for k in QUAT],dtype=np.float64)
-        qw=qmul(ref, qrel)
-        x=np.concatenate([raw, qw])
+        qn=np.linalg.norm(qrel)
+        qrel=qrel/qn if qn>1e-12 else np.array([1.,0.,0.,0.])
+        x=np.concatenate([raw, qrel])
         seq=int(r['seq']); t=int(r['t_us']); boot=(r['source_mac'],r['boot_id'])
         if any(abs(v)>=32760 for v in raw):
             if seg: segments.append(np.array(seg)); seg=[]
@@ -69,39 +60,31 @@ def load(path):
             if boot!=oldboot or not 1<=step<=MAX_STEP or not 2000*step<=dt<=6500*step:
                 if seg: segments.append(np.array(seg)); seg=[]
             else:
+                # Align sign before linear interpolation so q and -q never cancel
+                x_aligned=x.copy()
+                if np.dot(oldx[6:10], x_aligned[6:10]) < 0.0:
+                    x_aligned[6:10] = -x_aligned[6:10]
                 for j in range(1,step):
-                    interp=oldx+(x-oldx)*(j/step)
-                    qn=np.linalg.norm(interp[6:10])
-                    if qn>1e-12: interp[6:10]/=qn
+                    interp=oldx+(x_aligned-oldx)*(j/step)
+                    inorm=np.linalg.norm(interp[6:10])
+                    if inorm>1e-12: interp[6:10]/=inorm
                     seg.append(interp); gaps+=1
         seg.append(x); prev=(seq,t,boot,x); total+=1
     if seg: segments.append(np.array(seg))
     return label,segments,total,gaps
 
-def peak_yaws(segments, threshold):
-    yaws=[]
+def windows(segments,label,threshold,spatial=True):
+    out=[]; peaks=0
     for s in segments:
         if len(s)<N: continue
         e=energy(s); last=-COOLDOWN
         for end in range(N-1,len(s)):
             p=end-(N-1-CENTER)
-            if e[p]>=threshold and e[p]>=np.max(e[p-RADIUS:p+RADIUS+1]) and p-last>=COOLDOWN:
-                last=p; yaws.append(float(q_yaw_rad(s[p,6:10])))
-    return yaws
-
-def windows(segments,label,threshold,spatial=True,yaw_shift_rad=0.0):
-    out=[]; peaks=0
-    for s in segments:
-        if len(s)<N: continue
-        s_rot=rotate_world_yaw(s, yaw_shift_rad) if spatial else s
-        e=energy(s_rot); last=-COOLDOWN
-        for end in range(N-1,len(s_rot)):
-            p=end-(N-1-CENTER)
             is_peak=e[p]>=threshold and e[p]>=np.max(e[p-RADIUS:p+RADIUS+1]) and p-last>=COOLDOWN
             if is_peak:
                 last=p; peaks+=1
             if is_peak or (label=='no_golpe' and end%48==0):
-                out.append(features(s_rot[end-N+1:end+1], spatial=spatial))
+                out.append(features(s[end-N+1:end+1], spatial=spatial))
     return out,peaks
 
 def cfloat(v):
@@ -126,50 +109,32 @@ def main():
     p.add_argument('--threshold',type=float,default=150)
     p.add_argument('--confidence',type=float,default=.75)
     p.add_argument('--backend',choices=['sklearn','tensorflow'],default='sklearn')
-    p.add_argument('--no-spatial',action='store_true',help='Disable calibrated 3D quaternion features (42-feature legacy mode)')
+    p.add_argument('--no-spatial',action='store_true',help='Disable calibrated 3D orientation features (42-feature legacy mode)')
     p.add_argument('--match',default='',help='Optional substring filter on CSV filenames (e.g. 20261216T)')
     p.add_argument('--out',type=pathlib.Path,default=ROOT/'gateway_c6_nn/main/model.h')
     a=p.parse_args()
     spatial=not a.no_spatial
     labels=a.classes.split(','); assert labels[0]=='no_golpe' and len(set(labels))==len(labels) and len(labels)>=2 and set(labels)<=set(LABELS), 'Clases: no_golpe primero y al menos un instrumento'
     if a.threshold<=0 or not 0<a.confidence<1: p.error('threshold positivo y confidence entre 0 y 1')
-    raw_takes={l:[] for l in labels}; rng=np.random.default_rng(42)
+    groups={l:[] for l in labels}; rng=np.random.default_rng(42)
     for path in sorted(a.dataset.glob('*.csv')):
         if a.match and a.match not in path.name: continue
         try: label,segs,rows,missing=load(path)
         except (ValueError,KeyError,OSError) as exc: print('OMITIDO',path.name,exc); continue
-        if label not in raw_takes: continue
-        raw_takes[label].append((path.name,segs,rows,missing))
+        if label not in groups: continue
+        xs,peaks=windows(segs,label,a.threshold,spatial=spatial)
+        print(f'{path.name}: {rows} filas, {missing} interpoladas, {peaks} picos, {len(xs)} ventanas')
+        if xs: groups[label].append((path.name,np.array(xs)))
 
-    # Split takes into train/test first so yaw centering uses ONLY train takes (zero leakage).
-    split_idx={}
-    for label in labels:
-        gs=raw_takes[label]
-        if len(gs)<2: sys.exit(f'Faltan tomas de {label}')
-        order=rng.permutation(len(gs)); ntest=max(1,round(.2*len(gs)))
-        split_idx[label]=set(order[:ntest])
-
-    yaw_zero_rad=0.0
-    if spatial and 'redoblante' in raw_takes:
-        train_yaws=[]
-        for j,(_,segs,_,_) in enumerate(raw_takes['redoblante']):
-            if j not in split_idx['redoblante']:
-                train_yaws.extend(peak_yaws(segs, a.threshold))
-        if train_yaws:
-            # Circular median / mean via atan2(median sin, median cos)
-            s_med=float(np.median(np.sin(train_yaws))); c_med=float(np.median(np.cos(train_yaws)))
-            yaw_zero_rad=math.atan2(s_med, c_med)
-            print(f'Centrando yaw de entrenamiento usando redoblante (train): {math.degrees(yaw_zero_rad):.2f} deg -> 0.0 deg')
+    for label,gs in groups.items():
+        if len(gs)<2 or sum(len(x) for _,x in gs)<5: sys.exit(f'Faltan datos de {label}: minimo 2 tomas utilizables y 5 ventanas.')
 
     tr=[]; ty=[]; te=[]; ey=[]; split={}
     for i,label in enumerate(labels):
-        split[label]={'train':[],'test':[]}
-        for j,(name,segs,rows,missing) in enumerate(raw_takes[label]):
-            xs,peaks=windows(segs,label,a.threshold,spatial=spatial,yaw_shift_rad=-yaw_zero_rad)
-            print(f'{name}: {rows} filas, {missing} interpoladas, {peaks} picos, {len(xs)} ventanas')
-            if not xs: continue
-            if j in split_idx[label]: te.extend(xs); ey.extend([i]*len(xs)); split[label]['test'].append(name)
-            else: tr.extend(xs); ty.extend([i]*len(xs)); split[label]['train'].append(name)
+        gs=groups[label]; order=rng.permutation(len(gs)); ntest=max(1,round(.2*len(gs))); test=set(order[:ntest]); split[label]={'train':[],'test':[]}
+        for j,(name,x) in enumerate(gs):
+            if j in test: te.extend(x); ey.extend([i]*len(x)); split[label]['test'].append(name)
+            else: tr.extend(x); ty.extend([i]*len(x)); split[label]['train'].append(name)
 
     tr=np.array(tr); ty=np.array(ty); te=np.array(te); ey=np.array(ey)
     if any(np.sum(ty==i)<3 for i in range(len(labels))): sys.exit('Muy pocas ventanas de entrenamiento por clase; graba mas tomas.')
@@ -201,7 +166,7 @@ def main():
     print('\nEvaluacion por tomas NO vistas (ventanas, no rendimiento en vivo):\n',classification_report(ey,pred,labels=list(range(len(labels))),target_names=labels,zero_division=0)); cm=confusion_matrix(ey,pred,labels=list(range(len(labels)))); print(cm)
     print('Cobertura umbral confianza:',round(float(accepted.mean()),3)); print('Acierto en aceptadas:',round(float((pred[accepted]==ey[accepted]).mean()),3) if accepted.any() else 'N/A')
     export(a.out,scaler,weights,biases,labels,a.threshold,a.confidence,spatial)
-    report={'labels':labels,'spatial':spatial,'nn_in':int(nn_in),'yaw_zero_train_deg':round(math.degrees(yaw_zero_rad),2),'train_windows':len(tr),'test_windows':len(te),'accuracy':float((pred==ey).mean()),'confusion_matrix':cm.tolist(),'confidence_coverage':float(accepted.mean()),'split':split,'threshold_dps':a.threshold,'confidence':a.confidence,'backend':a.backend}
+    report={'labels':labels,'spatial':spatial,'zero_reference':'body_original_qrel','nn_in':int(nn_in),'train_windows':len(tr),'test_windows':len(te),'accuracy':float((pred==ey).mean()),'confusion_matrix':cm.tolist(),'confidence_coverage':float(accepted.mean()),'split':split,'threshold_dps':a.threshold,'confidence':a.confidence,'backend':a.backend}
     a.out.with_suffix('.json').write_text(json.dumps(report,indent=2)); print('\nModelo exportado:',a.out)
 
 if __name__=='__main__': main()
