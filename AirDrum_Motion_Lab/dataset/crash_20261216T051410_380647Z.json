@@ -1,0 +1,31 @@
+{
+  "take_id": "20261216T051410_380647Z",
+  "label": "crash",
+  "participant": "P01",
+  "hand": "derecha",
+  "rows": 4056,
+  "missing": 176,
+  "timing_gaps": 37,
+  "saturated": 0,
+  "markers": 0,
+  "source_mac": "44bd8dcdfbac",
+  "boot_id": 1778105153,
+  "started_utc": "2026-12-16T05:14:10.380969+00:00",
+  "gyro_bias_dps": [
+    0.08459574468085107,
+    0.23174468085106384,
+    -0.25408510638297876
+  ],
+  "reference_quaternion": [
+    0.9955052565883723,
+    -0.09470629677277494,
+    3.816420188687226e-05,
+    0.0
+  ],
+  "odr_hz": 240,
+  "accel_range_g": 16,
+  "gyro_range_dps": 2000,
+  "reason": "Captura guardada",
+  "ended_utc": "2026-12-16T05:14:28.453041+00:00",
+  "demo": false
+}
