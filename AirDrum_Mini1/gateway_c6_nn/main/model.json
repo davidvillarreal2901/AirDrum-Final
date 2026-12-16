@@ -1,0 +1,135 @@
+{
+  "labels": [
+    "no_golpe",
+    "hi_hat",
+    "redoblante",
+    "tom1",
+    "tom2",
+    "crash"
+  ],
+  "train_windows": 658,
+  "test_windows": 158,
+  "accuracy": 0.6265822784810127,
+  "confusion_matrix": [
+    [
+      73,
+      16,
+      2,
+      0,
+      2,
+      2
+    ],
+    [
+      0,
+      5,
+      2,
+      1,
+      0,
+      4
+    ],
+    [
+      0,
+      3,
+      1,
+      4,
+      0,
+      1
+    ],
+    [
+      0,
+      2,
+      0,
+      6,
+      2,
+      4
+    ],
+    [
+      0,
+      2,
+      0,
+      4,
+      6,
+      1
+    ],
+    [
+      0,
+      2,
+      0,
+      4,
+      1,
+      8
+    ]
+  ],
+  "confidence_coverage": 0.9873417721518988,
+  "split": {
+    "no_golpe": {
+      "train": [
+        "no_golpe_20261215T163055_481219Z.csv",
+        "no_golpe_20261215T163113_377392Z.csv",
+        "no_golpe_20261215T163136_686272Z.csv",
+        "no_golpe_20261215T163156_734507Z.csv"
+      ],
+      "test": [
+        "no_golpe_20261215T163217_206809Z.csv"
+      ]
+    },
+    "hi_hat": {
+      "train": [
+        "hi_hat_20261215T163327_535859Z.csv",
+        "hi_hat_20261215T163549_964860Z.csv",
+        "hi_hat_20261215T163740_996193Z.csv",
+        "hi_hat_20261215T164245_897385Z.csv"
+      ],
+      "test": [
+        "hi_hat_20261215T163929_804945Z.csv"
+      ]
+    },
+    "redoblante": {
+      "train": [
+        "redoblante_20261215T163348_045513Z.csv",
+        "redoblante_20261215T163614_408692Z.csv",
+        "redoblante_20261215T163945_248386Z.csv",
+        "redoblante_20261215T164301_773267Z.csv"
+      ],
+      "test": [
+        "redoblante_20261215T163753_917362Z.csv"
+      ]
+    },
+    "tom1": {
+      "train": [
+        "tom1_20261215T163420_929850Z.csv",
+        "tom1_20261215T163630_076252Z.csv",
+        "tom1_20261215T164108_171944Z.csv",
+        "tom1_20261215T164315_928497Z.csv"
+      ],
+      "test": [
+        "tom1_20261215T163812_156226Z.csv"
+      ]
+    },
+    "tom2": {
+      "train": [
+        "tom2_20261215T163643_266562Z.csv",
+        "tom2_20261215T163824_397653Z.csv",
+        "tom2_20261215T164123_563420Z.csv",
+        "tom2_20261215T164332_141664Z.csv"
+      ],
+      "test": [
+        "tom2_20261215T163438_117879Z.csv"
+      ]
+    },
+    "crash": {
+      "train": [
+        "crash_20261215T163520_694253Z.csv",
+        "crash_20261215T163656_304018Z.csv",
+        "crash_20261215T163842_067846Z.csv",
+        "crash_20261215T164137_254500Z.csv"
+      ],
+      "test": [
+        "crash_20261215T164344_819771Z.csv"
+      ]
+    }
+  },
+  "threshold_dps": 45,
+  "confidence": 0.65,
+  "backend": "sklearn"
+}

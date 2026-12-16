@@ -1,0 +1,20 @@
+# Artefactos locales (se regeneran en cada equipo).
+build/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+sdkconfig
+sdkconfig.old
+managed_components/
+.DS_Store
+*.log
+*.mid
+*.pem
+*.key
+.env
+.env.*
+# Configuracion Wi-Fi privada: generar con configure_wifi.py.
+net_config.h
+# No excluir dataset, model.h, model.json ni model.npz.
