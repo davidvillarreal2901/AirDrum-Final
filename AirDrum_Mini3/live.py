@@ -21,6 +21,57 @@ class Model:
         z=z@self.w[2]+self.b[2]; z=np.exp(z-z.max()); z/=z.sum(); i=int(z.argmax())
         return self.labels[i],float(z[i])
 
+
+class TensorFlowModel(Model):
+    def __init__(self, path):
+        super().__init__(path)
+        import tensorflow as tf
+
+        self.tf = tf
+        keras_path = pathlib.Path(path).with_suffix(".keras")
+        self.net = tf.keras.models.load_model(
+            str(keras_path), compile=False
+        )
+
+        expected = [a for pair in zip(self.w, self.b) for a in pair]
+        actual = self.net.get_weights()
+
+        if len(actual) != len(expected) or any(
+            not np.allclose(a, b)
+            for a, b in zip(actual, expected)
+        ):
+            raise ValueError("Los modelos Keras y NPZ no coinciden")
+
+        self.forward = tf.function(
+            lambda x: self.net(x, training=False),
+            input_signature=[
+                tf.TensorSpec((1, 42), tf.float32)
+            ]
+        )
+
+        self.forward(tf.zeros((1, 42), dtype=tf.float32))
+
+        print("Inferencia activa con TensorFlow", tf.__version__)
+
+    def predict(self, w):
+        x = np.asarray(w, dtype=np.float64) / 32768.0
+
+        f = np.concatenate([
+            x.reshape(4, 12, 6).mean(axis=1).ravel(),
+            x.min(axis=0),
+            x.max(axis=0),
+            x.std(axis=0)
+        ])
+
+        z = ((f - self.mean) / self.scale).astype(np.float32)
+
+        tensor = self.tf.convert_to_tensor(z[None, :])
+        probs = self.forward(tensor).numpy()[0]
+
+        i = int(np.argmax(probs))
+        return self.labels[i], float(probs[i])
+
+
 class Detector:
     def __init__(self,model,emit):
         self.model=model;self.emit=emit;self.window=collections.deque(maxlen=48);self.prev=None;self.last=60;self.missing=0;self.resets=0;self.samples=0
@@ -105,7 +156,7 @@ class Live(Controller):
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--model',default='model.npz');p.add_argument('--bind',default='10.42.0.1');p.add_argument('--port',type=int,default=5005);p.add_argument('--record-midi',default='performance.mid');p.add_argument('--midi',action='store_true',help='Puerto MIDI virtual ALSA mediante mido/rtmidi');p.add_argument('--audio-host',help='IP del Mac con mac_audio.py');a=p.parse_args()
-    model=Model(a.model)
+    model=TensorFlowModel(a.model)
     with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
         sock.bind((a.bind,a.port));out=Output(a);link=UDPLink(sock);c=Live(link,model,out)
         print(f'AIRDRUM MINI3 | inferencia EN RASPBERRY | clases={model.labels}');c.command('help')
