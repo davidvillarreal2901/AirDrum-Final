@@ -44,6 +44,13 @@ static void wifi_init(void) {
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT,ESP_EVENT_ANY_ID,wifi_event,NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT,IP_EVENT_STA_GOT_IP,wifi_event,NULL));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM)); ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    // Compatibilidad con la baqueta programada para el gateway C6.
+    const uint8_t legacy_mac[6] = {
+        0xe4, 0xb0, 0x63, 0x42, 0xc8, 0xc4
+    };
+    ESP_ERROR_CHECK(esp_wifi_set_mac(WIFI_IF_STA, legacy_mac));
+    printf("# GATEWAY MAC COMPATIBLE C6\\n");
+
     wifi_config_t wc={.sta={.ssid=AD_WIFI_SSID,.password=AD_WIFI_PASSWORD,.channel=AD_CHANNEL,.threshold.authmode=WIFI_AUTH_WPA2_PSK}};
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA,&wc)); ESP_ERROR_CHECK(esp_wifi_start()); ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 }
