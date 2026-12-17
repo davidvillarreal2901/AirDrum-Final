@@ -73,12 +73,41 @@ class Lab:
                 gap=step-1; dt=(t-self.t)/1e6; timing=int(dt>2.2/ODR)
             a=tuple(x*A_SCALE for x in raw[:3]); g=tuple(x*G_SCALE for x in raw[3:]); corrected=tuple(x-y for x,y in zip(g,self.bias))
             if self.t is None: self.q=tilt(a)
-            elif dt<=.05: self.q=orientation_step(self.q,a,corrected,dt)
-            else: self.status='Intervalo largo: orientación puede haber derivado; recalibrar'; self.calibrated=False
+            elif dt <= 0.05:
+                self.q = orientation_step(self.q, a, corrected, dt)
+
+            elif self.cal is None:
+                if dt <= 0.12 and self.last is not None:
+                    previous_a = self.last['a']
+                    previous_g = self.last['g']
+
+                    steps = max(1, math.ceil(dt * ODR))
+
+                    for k in range(steps):
+                        alpha = (k + 0.5) / steps
+
+                        ai = tuple(
+                            x + alpha * (y - x)
+                            for x, y in zip(previous_a, a)
+                        )
+
+                        gi = tuple(
+                            x + alpha * (y - x)
+                            for x, y in zip(previous_g, corrected)
+                        )
+
+                        self.q = orientation_step(
+                            self.q, ai, gi, dt / steps
+                        )
+
+                else:
+                    self.status = 'Interrupcion superior a 120 ms: recalibrar'
+                    self.calibrated = False
+
             self.seq=seq; self.t=t; self.last_seen=now; self.received+=1; self.missing+=gap; self.timing+=timing
             sat=int(any(abs(x)>=32760 for x in raw)); self.saturated+=sat
             if self.cal is not None:
-                if gap or timing or norm(g)>12 or not .85<norm(a)<1.15:
+                if norm(g)>12 or not .85<norm(a)<1.15:
                     self.cal=None; self.cal_start=None; self.status='Calibración cancelada: mantén la baqueta quieta y repite'
                 else:
                     if self.cal_start is None: self.cal_start=t
@@ -142,6 +171,14 @@ def serial_loop(lab,port):
                     buf.extend(b)
                     while b'\n' in buf:
                         line,_,rest=buf.partition(b'\n'); buf=bytearray(rest)
+                        if line.startswith(b'# LINK '):
+                            with lab.lock:
+                                lab.serial_status = (
+                                    'USB abierto: ' + port + ' | '
+                                    + line.decode('ascii','ignore').strip()
+                                )
+                            continue
+
                         s=parse(line.decode('ascii','ignore'))
                         if s: lab.ingest(s)
                     if len(buf)>4096: buf.clear()

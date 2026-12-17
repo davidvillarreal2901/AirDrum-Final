@@ -2,6 +2,7 @@
 #include <string.h>
 #include <inttypes.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <math.h>
 #include "freertos/FreeRTOS.h"
@@ -10,6 +11,7 @@
 #include "driver/gpio.h"
 #include "radio.h"
 #include "inference.h"
+#define LIVE_THRESHOLD_DPS 150.0f
 
 /* Hardware pins on custom ESP32-S3 AirDrum PCB */
 #define PIN_BTN_CAL     GPIO_NUM_0   /* SW2 (BOOT) -> manual zero calibration */
@@ -31,6 +33,10 @@ static float prev_sample[10], window[WN][10];
 static int filled = 0, since_peak = COOLDOWN;
 static uint32_t predictions = 0, missing = 0, resets = 0;
 
+static uint64_t last_strong_us = 0;
+static float last_strong_dps = 0.0f;
+static uint32_t return_rejected = 0;
+
 /* Exact motion_lab.py state: q (body->world), ref (zero reference), qrel = conj(ref)*q */
 static float q_state[4] = {1.f, 0.f, 0.f, 0.f};
 static float q_ref[4]   = {1.f, 0.f, 0.f, 0.f};
@@ -38,6 +44,32 @@ static float gyro_bias[3] = {0.f, 0.f, 0.f};
 static float cal_acc_sum[3], cal_acc_sq[3], cal_gyr_sum[3];
 static int cal_count = 0;
 static TickType_t led_off_tick = 0;
+static atomic_uint queue_drops = 0;
+static uint32_t rx_samples = 0, rx_missing = 0;
+static uint32_t rx_reordered = 0, rx_long_gaps = 0;
+static uint32_t saturated = 0, stick_reboots = 0;
+static bool radio_have_prev = false;
+static uint32_t radio_seq = 0;
+static uint64_t radio_t = 0;
+
+static bool track_radio(ad_sample_t s) {
+    if (radio_have_prev) {
+        uint32_t step = s.seq - radio_seq;
+        if (!step || step > 0x7fffffffu || s.t_us <= radio_t) {
+            rx_reordered++;
+            return false;
+        }
+        rx_missing += step - 1;
+        if (s.t_us - radio_t > 50000u)
+            rx_long_gaps++;
+    }
+
+    radio_have_prev = true;
+    radio_seq = s.seq;
+    radio_t = s.t_us;
+    rx_samples++;
+    return true;
+}
 
 static float norm3(const float v[3]) { return sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]); }
 
@@ -104,6 +136,9 @@ static void orientation_step(float q[4], const float a[3], const float g_dps[3],
 }
 
 static void start_calibration(const char *reason) {
+    last_strong_us = 0;
+    last_strong_dps = 0.0f;
+    led_off_tick = 0;
     cal_active = true;
     cal_count = 0;
     memset(cal_acc_sum, 0, sizeof(cal_acc_sum));
@@ -114,12 +149,8 @@ static void start_calibration(const char *reason) {
 }
 
 static void blink_calibrated_ok(void) {
-    for (int i = 0; i < 3; i++) {
-        gpio_set_level(PIN_LED_STATUS, 0); vTaskDelay(pdMS_TO_TICKS(70));
-        gpio_set_level(PIN_LED_STATUS, 1); vTaskDelay(pdMS_TO_TICKS(70));
-    }
-    gpio_set_level(PIN_LED_STATUS, 0);
-    led_off_tick = 0;
+    gpio_set_level(PIN_LED_STATUS, 1);
+    led_off_tick = xTaskGetTickCount() + pdMS_TO_TICKS(200);
 }
 
 static void reset_window(void) {
@@ -136,12 +167,164 @@ static void receive(const esp_now_recv_info_t *info, const uint8_t *data, int le
     if (r.packet.magic != AD_MAGIC || r.packet.version != AD_VERSION || r.packet.count != AD_BATCH) return;
     memcpy(r.mac, info->src_addr, 6);
     r.rssi = info->rx_ctrl ? info->rx_ctrl->rssi : 0;
-    xQueueSend(queue, &r, 0);
+    if (xQueueSend(queue, &r, 0) != pdTRUE)
+        atomic_fetch_add_explicit(
+            &queue_drops, 1u, memory_order_relaxed);
 }
 
 static float energy(const float *x) {
     return G_SCALE * sqrtf(x[3]*x[3] + x[4]*x[4] + x[5]*x[5]);
 }
+
+
+// AIRDRUM_YAW_V1: session correction in the body-relative frame.
+// Runtime-only. All changes occur on the application task, never on the radio callback.
+#if NN_IN != 60 || NN_OUT != 6 || NN_SPATIAL != 1
+#error "AirDrum yaw requires the 60-input, 6-class spatial model"
+#endif
+enum { AD_NREF = 10, AD_NANGLES = 61, AD_REF_DPS = 350 };
+typedef struct {
+    float sum[2][AD_NANGLES];
+    int hit[2][AD_NANGLES];
+} ad_scores_t;
+static ad_scores_t ad_scores;
+static float ad_anchors[AD_NREF][NN_IN], ad_tmp[NN_IN];
+static float ad_x[NN_IN], ad_h1[NN_H1], ad_h2[NN_H2], ad_z[NN_OUT];
+static int ad_offset, ad_count, ad_scan;
+static bool ad_teaching, ad_scanning, ad_waiting;
+static TickType_t ad_when;
+static uint64_t ad_last_peak;
+static unsigned ad_ab[4]; // equal, changed, newly accepted, newly rejected
+
+static int ad_angle(int i) { return 2*(i-30); }
+
+static int ad_score(const float *f, int deg, float *confidence, int wanted, float *loss) {
+    memcpy(ad_x, f, sizeof(ad_x));
+    if (deg) {
+        const float a = deg*DEG2RAD, c = cosf(a), s = sinf(a);
+        // Rotate the two XYZ vectors of center, mean and difference before normalization.
+        for (int k=42; k<60; k+=3) {
+            ad_x[k] = c*f[k] - s*f[k+1];
+            ad_x[k+1] = s*f[k] + c*f[k+1];
+        }
+    }
+    for (int k=0; k<NN_IN; k++) ad_x[k] = (ad_x[k]-nn_mean[k])/nn_scale[k];
+    ad_dense(ad_x, NN_IN, nn_w1, nn_b1, ad_h1, NN_H1, 1);
+    ad_dense(ad_h1, NN_H1, nn_w2, nn_b2, ad_h2, NN_H2, 1);
+    ad_dense(ad_h2, NN_H2, nn_w3, nn_b3, ad_z, NN_OUT, 0);
+    int best=0;
+    for (int k=1; k<NN_OUT; k++) if (ad_z[k]>ad_z[best]) best=k;
+    float sum=0.f;
+    for (int k=0; k<NN_OUT; k++) sum+=expf(ad_z[k]-ad_z[best]);
+    *confidence=1.f/sum;
+    if (loss) *loss=fminf(8.f, (ad_z[best]-ad_z[wanted])+logf(sum));
+    return best;
+}
+
+static void ad_reset_profile(void) {
+    ad_teaching=ad_scanning=ad_waiting=false;
+    ad_offset=ad_count=ad_scan=0;
+    ad_last_peak=0;
+    memset(ad_ab,0,sizeof(ad_ab));
+}
+static void ad_prompt(void) {
+    printf("# GUIA %d/10 %s | un golpe claro, espera OK antes del siguiente\n",
+           ad_count+1,nn_labels[1+ad_count/2]);
+}
+static void ad_begin_profile(void) {
+    ad_reset_profile();
+    memset(&ad_scores,0,sizeof(ad_scores));
+    ad_teaching=true;
+    ad_waiting=true;
+    ad_when=xTaskGetTickCount()+pdMS_TO_TICKS(2000);
+    printf("# GUIA | preparate, sigue el monitor. SW2 corto cancela y vuelve a cero.\n");
+}
+static void ad_capture(float e, uint64_t t) {
+    if (!ad_teaching || ad_waiting || e<AD_REF_DPS) return;
+    if (ad_last_peak && (t<=ad_last_peak || t-ad_last_peak<950000ULL)) return;
+    ad_features(window,ad_anchors[ad_count]);
+    ad_last_peak=t;
+    printf("# OK %d/10 %s pico=%.1f dps\n",ad_count+1,nn_labels[1+ad_count/2],e);
+    ad_count++;
+    if (ad_count==AD_NREF) {
+        ad_teaching=false;
+        ad_scanning=true;
+        printf("# GUIA calculando, mantente quieto...\n");
+    } else {
+        ad_waiting=true;
+        ad_when=xTaskGetTickCount()+pdMS_TO_TICKS((ad_count%2)?1100:2200);
+    }
+}
+static void ad_scan_one(void) {
+    // One anchor per step, so the radio queue remains serviced.
+    const int i=ad_scan/AD_NREF, j=ad_scan%AD_NREF, round=j%2, label=1+j/2;
+    float conf, loss;
+    int cls=ad_score(ad_anchors[j],ad_angle(i),&conf,label,&loss);
+    ad_scores.sum[round][i]+=loss;
+    ad_scores.hit[round][i]+=(cls==label && conf>=NN_CONFIDENCE);
+    ad_scan++;
+}
+static float ad_cost(int i, int round) {
+    float a=(float)ad_angle(i)/30.f;
+    float l=round==2 ? (ad_scores.sum[0][i]+ad_scores.sum[1][i])*0.5f :
+                       ad_scores.sum[round][i];
+    return l+0.10f*a*a;
+}
+static int ad_best(int round) {
+    int best=30;
+    for (int i=0;i<AD_NANGLES;i++) if (ad_cost(i,round)<ad_cost(best,round)) best=i;
+    return best;
+}
+static void ad_finish_profile(void) {
+    int i=ad_best(2), a=ad_best(0), b=ad_best(1);
+    int before=ad_scores.hit[0][30]+ad_scores.hit[1][30];
+    int after=ad_scores.hit[0][i]+ad_scores.hit[1][i];
+    // Two-way validation: use each half to choose a rotation for the other half.
+    int cross=ad_scores.hit[0][b]+ad_scores.hit[1][a];
+    bool good=i>0 && i<AD_NANGLES-1 && abs(ad_angle(a)-ad_angle(b))<=16 &&
+              cross>before && after>before && after>=6 &&
+              ad_cost(i,2)+0.25f<ad_cost(30,2) &&
+              ad_scores.sum[0][b]+ad_scores.sum[1][a] <
+              ad_scores.sum[0][30]+ad_scores.sum[1][30];
+    ad_offset=good ? ad_angle(i) : 0;
+    ad_scanning=false;
+    printf("# PERFIL %s yaw=%+d grados | propuesta=%+d pares=%+d/%+d base=%d/10 ajuste=%d/10 cruzado=%d/10\n",
+           good?"ACTIVO":"BASE",ad_offset,ad_angle(i),ad_angle(a),ad_angle(b),before,after,cross);
+    printf("# LISTO | prueba otros golpes. SW2 corto borra el perfil y recalibra.\n");
+}
+static void ad_profile_tick(TickType_t now) {
+    if (!calibrated || cal_active) {
+        if (ad_offset || ad_teaching || ad_scanning) ad_reset_profile();
+        return;
+    }
+    if (ad_teaching && ad_waiting && (int32_t)(now-ad_when)>=0) {
+        ad_waiting=false;
+        ad_prompt();
+    }
+    if (ad_scanning) {
+        for (int k=0;k<8 && ad_scan<AD_NREF*AD_NANGLES;k++) ad_scan_one();
+        if (ad_scan==AD_NREF*AD_NANGLES) ad_finish_profile();
+    }
+}
+static int ad_live(const float w[WN][10], float *confidence, float peak) {
+    if (!ad_offset) return ad_predict(w,confidence);
+    ad_features(w,ad_tmp);
+    float base_conf;
+    int base=ad_score(ad_tmp,0,&base_conf,0,NULL);
+    int cls=ad_score(ad_tmp,ad_offset,confidence,0,NULL);
+    int old=(base_conf>=NN_CONFIDENCE)?base:-1;
+    int curr=(*confidence>=NN_CONFIDENCE)?cls:-1;
+    ad_ab[old==curr?0:1]++;
+    if (old<=0 && curr>0) ad_ab[2]++;
+    if (old>0 && curr<=0) ad_ab[3]++;
+    if (old!=curr && (old>0 || curr>0)) {
+        printf("# AB base=%s %.2f perfil=%s %.2f pico=%.1f\n",
+            old>0?nn_labels[old]:"-",base_conf,curr>0?nn_labels[curr]:"-",*confidence,peak);
+    }
+    return cls;
+}
+// END_AIRDRUM_YAW_V1
+
 
 static void push(const float x[10], uint64_t timestamp) {
     if (filled < WN) memcpy(window[filled++], x, 10 * sizeof(float));
@@ -149,26 +332,46 @@ static void push(const float x[10], uint64_t timestamp) {
         memmove(window, window + 1, (WN - 1) * 10 * sizeof(float));
         memcpy(window[WN - 1], x, 10 * sizeof(float));
     }
+    if (ad_scanning) return;
     if (since_peak < COOLDOWN) since_peak++;
     if (filled < WN || since_peak < COOLDOWN || cal_active || !calibrated) return;
 
     float e = energy(window[CENTER]);
-    if (e < NN_THRESHOLD) return;
+    if (e < LIVE_THRESHOLD_DPS) return;
     for (int i = CENTER - RADIUS; i <= CENTER + RADIUS; i++) {
         if (energy(window[i]) > e) return;
     }
+    if (ad_teaching) {
+        ad_capture(e,timestamp);
+        return;
+    }
+    if (last_strong_us &&
+        timestamp > last_strong_us &&
+        timestamp - last_strong_us <= 450000ULL &&
+        e < 450.0f &&
+        e < 0.45f * last_strong_dps) {
+        return_rejected++;
+        return;
+    }
+
     since_peak = 0;
     float confidence = 0.f;
-    int cls = ad_predict(window, &confidence);
+    int cls = ad_live(window, &confidence, e);
     predictions++;
 
     float roll, pitch, yaw;
     q_euler_deg(&window[CENTER][6], &roll, &pitch, &yaw);
     const char *label = (confidence >= NN_CONFIDENCE) ? nn_labels[cls] : "incierto";
-    printf("PRED,%s,%.3f,peak_dps=%.1f,yaw=%+.1f,pitch=%+.1f,roll=%+.1f,t_us=%"PRIu64"\n",
+    if (strcmp(label, "no_golpe") != 0)
+        printf("PRED,%s,%.3f,peak_dps=%.1f,yaw=%+.1f,pitch=%+.1f,roll=%+.1f,t_us=%"PRIu64"\n",
            label, confidence, e, yaw, pitch, roll, timestamp);
 
     if (cls > 0 && confidence >= NN_CONFIDENCE) {
+
+        if (e >= 700.0f) {
+            last_strong_us = timestamp;
+            last_strong_dps = e;
+        }
         gpio_set_level(PIN_LED_STATUS, 1);
         led_off_tick = xTaskGetTickCount() + pdMS_TO_TICKS(50);
     }
@@ -220,7 +423,11 @@ static void step_calibration(const float a[3], const float g_raw[3]) {
 static void ingest(ad_sample_t s) {
     float raw[6] = { s.ax, s.ay, s.az, s.gx, s.gy, s.gz };
     for (int i = 0; i < 6; i++) {
-        if (fabsf(raw[i]) >= 32760.f) { reset_window(); return; }
+        if (fabsf(raw[i]) >= 32760.f) {
+            saturated++;
+            reset_window();
+            return;
+        }
     }
     float a[3] = { raw[0]*A_SCALE, raw[1]*A_SCALE, raw[2]*A_SCALE };
     float g_raw[3] = { raw[3]*G_SCALE, raw[4]*G_SCALE, raw[5]*G_SCALE };
@@ -246,9 +453,37 @@ static void ingest(ad_sample_t s) {
         uint64_t dt_us = s.t_us - prev_t;
         missing += step - 1;
         float dt = (float)dt_us * 1e-6f;
-        if (dt <= 0.05f) orientation_step(q_state, a, g_corr, dt);
-        else {
-            printf("# INTERVALO LARGO (%.2fs): presiona SW2 (BOOT) para recalibrar cero\n", dt);
+        if (dt <= 0.05f) {
+            orientation_step(q_state, a, g_corr, dt);
+
+        } else if (dt <= 0.12f) {
+
+            int n = (int)ceilf(dt * 240.0f);
+
+            for (int k = 0; k < n; k++) {
+
+                float alpha = ((float)k + 0.5f) / n;
+                float ai[3], gi[3];
+
+                for (int j = 0; j < 3; j++) {
+
+                    float pa = prev_sample[j] * A_SCALE;
+                    float pg = prev_sample[j+3] * G_SCALE
+                               - gyro_bias[j];
+
+                    ai[j] = pa + alpha * (a[j] - pa);
+                    gi[j] = pg + alpha * (g_corr[j] - pg);
+                }
+
+                orientation_step(q_state, ai, gi, dt / n);
+            }
+
+        } else {
+            calibrated = false;
+            reset_window();
+
+            printf("# INTERRUPCION %.3fs: recalibrar cero\n", dt);
+            return;
         }
         float ref_c[4], qrel[4];
         q_conj(q_ref, ref_c);
@@ -319,13 +554,15 @@ void app_main(void) {
     ESP_ERROR_CHECK(esp_now_register_recv_cb(receive));
 
     printf("# AIRDRUM SPATIAL NN READY ch=%d classes=%d in=%d threshold=%.1f dps confidence=%.2f\n",
-           AD_CHANNEL, NN_OUT, NN_IN, NN_THRESHOLD, NN_CONFIDENCE);
+           AD_CHANNEL, NN_OUT, NN_IN, LIVE_THRESHOLD_DPS, NN_CONFIDENCE);
     printf("# [MANUAL ZERO] Ponte en tu posicion de cero corporal y presiona SW2 (BOOT) para calibrar (LED D1 parpadea lento mientras espera).\n");
 
     received_t r;
     uint32_t packets = 0;
+    printf("# PERFIL v1 | SW2 corto: cero. Despues manten SW2 1.5 s y suelta para la guia.\n");
     bool btn_last = true;
-    TickType_t btn_debounce = 0;
+    TickType_t btn_down = 0;
+    bool btn_armed = false;
     TickType_t slow_blink = 0;
     bool blink_state = false;
 
@@ -343,12 +580,30 @@ void app_main(void) {
             led_off_tick = 0;
         }
 
+        // Short release = set zero. Long release = guided calibration.
         bool btn_now = (gpio_get_level(PIN_BTN_CAL) != 0);
-        if (!btn_now && btn_last && (int32_t)(now - btn_debounce) >= 0) {
-            btn_debounce = now + pdMS_TO_TICKS(300);
-            start_calibration("boton SW2/BOOT");
+        if (!btn_now && btn_last) {
+            btn_down = now;
+            btn_armed = true;
+        }
+        if (btn_now && !btn_last && btn_armed) {
+            TickType_t held = now-btn_down;
+            btn_armed = false;
+            if (held >= pdMS_TO_TICKS(1200)) {
+                if (calibrated && !cal_active) {
+                    reset_window();
+                    ad_begin_profile();
+                } else {
+                    printf("# GUIA primero calibra el cero con SW2 corto.\n");
+                }
+            } else if (held >= pdMS_TO_TICKS(40)) {
+                ad_reset_profile();
+                calibrated = false;
+                start_calibration("boton SW2/BOOT");
+            }
         }
         btn_last = btn_now;
+        ad_profile_tick(now);
 
         if (xQueueReceive(queue, &r, pdMS_TO_TICKS(20)) == pdTRUE) {
             if (!have_source) {
@@ -360,19 +615,39 @@ void app_main(void) {
             }
             if (memcmp(source, r.mac, 6) != 0) continue;
             if (boot_id != r.packet.boot_id) {
+                ad_reset_profile();
+                stick_reboots++;
+                radio_have_prev = false;
                 boot_id = r.packet.boot_id;
                 calibrated = false;
                 cal_active = false;
                 reset_window();
                 printf("# STICK REBOOTED -> Presiona SW2 (BOOT) cuando estes en posicion de cero.\n");
             }
-            for (int i = 0; i < r.packet.count; i++) ingest(r.packet.samples[i]);
+            for (int i = 0; i < r.packet.count; i++) {
+                if (track_radio(r.packet.samples[i]))
+                    ingest(r.packet.samples[i]);
+            }
             if (++packets % 300 == 0) {
+                if (ad_offset) printf("# AB yaw=%+d iguales=%u cambios=%u nuevos=%u omitidos=%u\n",
+                       ad_offset,ad_ab[0],ad_ab[1],ad_ab[2],ad_ab[3]);
                 float ref_c[4], qrel[4], rl = 0.f, pt = 0.f, yw = 0.f;
                 q_conj(q_ref, ref_c); q_mul(ref_c, q_state, qrel); q_unit(qrel);
                 q_euler_deg(qrel, &rl, &pt, &yw);
                 printf("# packets=%"PRIu32" predictions=%"PRIu32" missing=%"PRIu32" resets=%"PRIu32" rssi=%d yaw=%+.1f cal=%d\n",
                        packets, predictions, missing, resets, r.rssi, yw, calibrated ? 1 : 0);
+
+                printf("# LINK samples=%" PRIu32
+                       " lost=%" PRIu32
+                       " queue_drop=%u"
+                       " reordered=%" PRIu32
+                       " long_gaps=%" PRIu32
+                       " saturated=%" PRIu32
+                       " reboots=%" PRIu32 "\n",
+                       rx_samples, rx_missing,
+                       atomic_load_explicit(&queue_drops, memory_order_relaxed),
+                       rx_reordered, rx_long_gaps,
+                       saturated, stick_reboots);
             }
         }
     }

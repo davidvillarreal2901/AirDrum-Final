@@ -1,0 +1,412 @@
+AIRDRUM - MANUAL DE OPERACION OFFLINE
+Miniproyectos 1, 2 y 3 | 15 de diciembre de 2026
+
+Puertos habituales del Mac (pueden cambiar al reconectar):
+  C5: /dev/cu.usbmodem101
+  C6: /dev/cu.usbmodem11201
+
+En el Mac están las carpetas:
+  ~/Downloads/AirDrum_Motion_Lab
+  ~/Downloads/AirDrum_Mini1
+  ~/Downloads/AirDrum_Mini2_WiFi
+  ~/Downloads/AirDrum_Mini3
+
+En Raspberry:
+  ~/AirDrum_Mini2_WiFi/control.py
+  ~/AirDrum_Mini3/ (train.py, live.py, control.py, dataset, model.npz)
+  ~/airdrum-env/ (NumPy y Scikit-learn instalados)
+
+Para Mini2 y Mini3 usar AirDrum_Mini2_WiFi, NO AirDrum_Mini2 (USB).
+Los USB de las ESP se usan para programar, monitorear o alimentar; en Mini2
+y Mini3 los datos y comandos entre C5, C6 y Pi viajan por radio.
+
+COMANDOS COMUNES PARA PROGRAMAR LAS ESP (MAC)
+
+Ejecutar al abrir una terminal nueva destinada a ESP-IDF:
+
+. '/Users/david/.espressif/tools/activate_idf_v6.1.sh'
+export PATH="$HOME/.espressif/tools/riscv32-esp-elf/esp-15.2.0_20251204/riscv32-esp-elf/bin:$PATH"
+riscv32-esp-elf-gcc --version
+ls /dev/cu.*
+
+Cerrar monitores seriales con Ctrl+] antes de volver a programar una placa.
+Si el puerto está ocupado:
+
+lsof /dev/cu.usbmodem11201 /dev/tty.usbmodem11201
+
+Cerrar el proceso identificado. No matar procesos indiscriminadamente.
+En los proyectos ya compilados basta idf.py -p PUERTO flash. No hace falta
+repetir set-target; éste limpia la compilación anterior. Si se perdió la
+configuración, ejecutar idf.py set-target esp32c5 o esp32c6 según corresponda,
+y luego flash. Se necesita conservar el SDK, toolchain y dependencias locales.
+
+1. MINIPROYECTO 1 - ENTRENAR EN MAC, INFERIR EN ESP32-C6
+
+Arquitectura:
+  Entrenamiento: dataset del Mac -> train.py -> model.h -> firmware C6.
+  Ejecución: IMU -> C5 -> ESP-NOW -> C6 (red neuronal) -> PRED por USB.
+
+La Raspberry NO es necesaria. El Mac solo se necesita para programar y
+visualizar las predicciones; no calcula la inferencia durante la demostración.
+
+1.1 Restaurar los firmwares de la demostración original (MAC).
+
+Si vienes de Mini2/Mini3, cerrar primero control.py o live.py con quit.
+En terminal ESP-IDF, para restaurar exactamente Mini1:
+
+cd ~/Downloads/AirDrum_Motion_Lab/stick_c5
+idf.py -p /dev/cu.usbmodem101 flash
+
+cd ~/Downloads/AirDrum_Mini1/gateway_c6_nn
+ls -lh main/model.h main/model.json
+idf.py -p /dev/cu.usbmodem11201 flash monitor
+
+Opción rápida: conservar la C5 del Mini2 WiFi y reiniciarla para que su IMU
+quede activo; comparte el mismo protocolo AD1 binario y canal 6. Solo se
+reprograma C6. Esta compatibilidad se deduce del código; para reproducir
+exactamente la configuración ya validada de Mini1, usar los dos firmwares
+anteriores como se indica arriba.
+
+Si ya está instalado el firmware Mini1 en C6, abrir monitor sin flashear:
+
+cd ~/Downloads/AirDrum_Mini1/gateway_c6_nn
+idf.py -p /dev/cu.usbmodem11201 monitor
+
+1.2 Demostración.
+
+Esperar:
+  # AIRDRUM NN READY ch=6 classes=6 threshold=45.0 dps confidence=0.65
+  # STICK CONNECTED ...
+
+Mover la baqueta reproduciendo los golpes de entrenamiento, con la misma
+mano y posición inicial. Dejar aproximadamente 1 s entre golpes de prueba.
+Ejemplo de salida:
+  PRED,redoblante,0.923,peak_dps=312.0,t_us=...
+
+La salida no aparece continuamente en reposo: solo ante candidatos a golpe.
+no_golpe = gesto descartado por la red; incierto = confianza menor a 0.65.
+Salir del monitor con Ctrl+]. La C6 sigue ejecutando su firmware.
+
+1.3 Reentrenar en Mac (OPCIONAL, no se requiere en cada demostración).
+
+En otra terminal del Mac:
+
+cd ~/Downloads/AirDrum_Mini1/train
+source .venv/bin/activate
+python -c 'import numpy, sklearn; print(numpy.__version__, sklearn.__version__)'
+python train.py --dataset ~/Downloads/AirDrum_Motion_Lab/dataset
+
+Se generan gateway_c6_nn/main/model.h y model.json. Repetir el flash de C6
+para incorporar los nuevos pesos. No se requiere pip install si el entorno
+ya tiene las dependencias. No sobrescribir el modelo funcional sin respaldo.
+
+1.4 Cómo funciona.
+
+La C5 adquiere los seis ejes RAW mediante I2C y envía lotes ESP-NOW de 4
+muestras con secuencia, timestamp y boot ID. La C6 detecta máximos locales
+de la magnitud de velocidad angular (umbral inicial 45 grados/s), arma una
+ventana de 48 muestras x 6 ejes y extrae 42 características: medias en 4
+bloques de 12 muestras (24 valores), mínimo, máximo y desviación estándar
+por eje (18 valores). Normaliza con parámetros aprendidos al entrenar.
+MLP: 42 entradas -> 32 ReLU -> 16 ReLU -> 6 salidas softmax.
+La red fue entrenada con Scikit-learn en Mac; en la C6 se ejecuta en C con
+pesos exportados, no con TensorFlow Lite Micro. No necesita Internet.
+La evaluación separa tomas completas, no ventanas aleatorias de una misma
+toma. El modelo previo obtuvo 99/158 ventanas correctas (~62,7%).
+
+2. MINIPROYECTO 2 - CONTROL INALAMBRICO SIN RED NEURONAL
+
+Arquitectura:
+  C5 (IMU/LED) <-> ESP-NOW canal 6 <-> C6 <-> Wi-Fi UDP <-> Raspberry.
+  Raspberry: decide y envía comandos. C6: gateway, no ejecuta IA.
+
+2.1 Restaurar firmware WiFi (MAC, solo si vienes de Mini1 o cambiaste firmware).
+
+Cerrar monitor anterior (Ctrl+]). Activar ESP-IDF como en sección 0.
+Si la C5 ya tiene Mini2 WiFi, no hace falta flashearla nuevamente.
+
+cd ~/Downloads/AirDrum_Mini2_WiFi/stick_c5
+idf.py -p /dev/cu.usbmodem101 flash
+
+cd ~/Downloads/AirDrum_Mini2_WiFi/gateway_c6
+idf.py -p /dev/cu.usbmodem11201 flash monitor
+
+Si la contraseña del hotspot cambió o falta net_config.h configurado:
+  cd ~/Downloads/AirDrum_Mini2_WiFi
+  python3 configure_wifi.py
+Introducir la contraseña localmente y regrabar C6. No compartir credenciales.
+Si la configuración no cambió, no ejecutar configure_wifi.py otra vez.
+
+2.2 Activar la red local (también sirve para Mini3).
+
+Conectar el Mac a la red Wi-Fi AirDrum-Lab y ejecutar:
+
+ssh airdrum@10.42.0.1
+
+Si el hotspot no está activo, entrar por la red habitual de la Raspberry:
+  ssh airdrum@airdrum.local
+(o por Ethernet/terminal local; consultar la IP real si cambió).
+Dentro de la Raspberry:
+
+nmcli connection show --active
+sudo nmcli connection up AirDrum-Lab
+
+Al activar el AP desde SSH sobre el Wi-Fi habitual, la sesión se desconecta.
+Reconectar Mac a AirDrum-Lab y entrar otra vez con ssh airdrum@10.42.0.1.
+Perfil: modo AP, WPA2, canal 6, banda bg, 10.42.0.1/24, ipv4.method shared.
+La C6 obtiene su IP por DHCP (última observada 10.42.0.165).
+El Internet no es necesario; no desconectar el hotspot porque el Mac diga
+"No Internet". Ethernet hacia el router es opcional y no transporta datos
+entre C5, C6 y Raspberry. Ver sección 5 para Internet compartido.
+
+2.3 Ejecutar controlador (RASPBERRY, dentro de SSH).
+
+cd ~/AirDrum_Mini2_WiFi
+python3 control.py
+
+Esperar Gateway UDP y datos del IMU. Los comandos siguientes se escriben
+DENTRO del programa, no en bash; pulsar Enter y esperar ACK entre comandos.
+
+status          consulta el estado de la PCB
+on              LED encendido
+off             LED apagado
+blink           LED parpadeando
+stop            IMU apagado (sin nuevas muestras después de las pendientes)
+start           IMU encendido (vuelven las muestras)
+threshold 150   umbral de velocidad angular en grados/s
+auto            control automático del LED, requiere IMU activo
+quit            salir del controlador
+
+Prueba sugerida: status, on, off, blink, stop, start, threshold 150, auto.
+Enviar uno por uno. En auto, mover la baqueta y luego dejarla quieta; el
+LED se activa sobre el umbral y se apaga ~0,7 s después del último movimiento
+que supera el umbral. on/off/blink/start/stop cancelan el modo automático.
+Si aparece SIN ACK, el estado es desconocido; repetir status y verificar
+físicamente antes de seguir. El programa reintenta hasta cuatro envíos.
+El comando quit no apaga la PCB; conserva el último estado.
+
+2.4 Cómo funciona.
+
+La C5 adquiere el IMU y controla GPIO6. La C6 recibe paquetes ESP-NOW y los
+convierte en líneas AD1 (RAW, secuencia, tiempo, RSSI) que envía por UDP a
+10.42.0.1:5005. La C6 usa puerto local 5006 y envía HELLO periódicamente.
+La Pi interpreta las muestras, convierte unidades (0,000488 g/LSB y 0,070
+grados/s/LSB), calcula la magnitud angular sqrt(gx^2+gy^2+gz^2), compara con
+el umbral y envía comandos CMD por UDP. La C6 los reenvía por ESP-NOW a C5.
+La C5 ejecuta el comando y responde ACK a través de la C6. start/stop
+escriben y verifican CTRL1 y CTRL2 del IMU (0x10 y 0x11; 0x07 activo, 0x00
+power-down). El ACK del LED informa el modo de firmware; verificar el LED
+visualmente. No hay inferencia neuronal. La telemetría UDP es best effort.
+
+3. MINIPROYECTO 3 - ENTRENAMIENTO E INFERENCIA EN RASPBERRY
+
+Usa EXACTAMENTE los mismos firmwares y red de Mini2 WiFi. No hay que
+programar ninguna ESP al cambiar de Mini2 a Mini3 o viceversa.
+
+Arquitectura:
+  C5 -> ESP-NOW -> C6 -> UDP -> Pi -> detector -> MLP -> MIDI.
+  Pi -> UDP -> C6 -> ESP-NOW -> C5 para control de IMU/LED.
+  Pi -> UDP -> Mac (opcional, reproducción de sonidos).
+
+3.1 Preparar Raspberry.
+
+Conectar Mac a AirDrum-Lab y entrar por SSH. Cerrar control.py con quit
+antes de iniciar live.py: ambos usan el puerto UDP 5005.
+
+ssh airdrum@10.42.0.1
+cd ~/AirDrum_Mini3
+source ~/airdrum-env/bin/activate
+python -c 'import numpy, sklearn; print(numpy.__version__, sklearn.__version__)'
+ls -lh model.npz model.json model.h
+
+Ya instalamos NumPy 2.5.5 y Scikit-learn 1.10.0 y generamos model.npz.
+No repetir instalación ni entrenamiento si el objetivo es solo tocar.
+
+3.2 Ejecutar inferencia sin audio en vivo (RASPBERRY).
+
+python live.py
+
+Esperar Gateway UDP y ACK. Mover la baqueta para generar PRED. Los comandos
+status, on, off, blink, start, stop, threshold 150 y auto siguen disponibles.
+Comandos adicionales dentro de live.py:
+  nn on    habilita inferencia (activa por defecto)
+  nn off   deshabilita inferencia, conserva control manual y telemetría
+  stats    predicciones, muestras recibidas, faltantes y resets de ventana
+  quit     termina y guarda el MIDI
+
+Si no llegan muestras, enviar status y start (esperar ACK entre ambos).
+Si solo quieres dejar grabación MIDI con nombre diferente:
+
+python live.py --record-midi demo3.mid
+
+El archivo performance.mid por defecto se sobrescribe al cerrar cada sesión.
+Salir con quit o Ctrl+C para que se escriba. No apagar de golpe la Pi.
+
+3.3 Ejecutar con audio inalámbrico en Mac.
+
+Cerrar live.py con quit antes de cambiar sus opciones.
+Terminal MAC 1 (no SSH):
+
+cd ~/Downloads/AirDrum_Mini3
+python3 mac_audio.py
+
+Terminal MAC 2 (no SSH):
+
+ipconfig getifaddr en0
+
+Identificar la IP real del Mac, que debe pertenecer a 10.42.0.0/24.
+En la Raspberry, con el entorno activo, usar esa IP. Ejemplo:
+
+cd ~/AirDrum_Mini3
+source ~/airdrum-env/bin/activate
+python live.py --audio-host 10.42.0.140 --record-midi demo3_audio.mid
+
+CAMBIAR 10.42.0.140 por la IP real del Mac si es distinta.
+El Mac debe mostrar "Mac audio: UDP 5007, espera golpes de la Raspberry".
+Permitir acceso a red local si macOS lo solicita. Revisar volumen.
+Cerrar primero live.py con quit; cerrar mac_audio.py con Ctrl+C.
+No necesita Internet ni instalar paquetes Python en Mac para este audio.
+
+3.4 Entrenar de nuevo en Raspberry (OPCIONAL; para demostrar entrenamiento).
+
+cd ~/AirDrum_Mini3
+source ~/airdrum-env/bin/activate
+find dataset -name '*.csv' | wc -l
+python train.py --dataset dataset
+
+Esperamos las 30 tomas originales. Este comando entrena localmente, exporta
+model.npz, model.h y model.json. Antes de repetir, respaldar los pesos si
+queremos conservar la versión previa. Cerrar live.py antes de entrenar y
+volverlo a abrir después para cargar el modelo nuevo. No hay que flashear
+C6 porque en Mini3 la red se ejecuta en la Pi.
+
+3.5 Cómo funciona.
+
+Mismo preprocesamiento y arquitectura MLP del Mini1, pero las operaciones
+se realizan en NumPy en la Raspberry. Los datos llegan por UDP, se ordenan
+por secuencia (se descartan duplicados/atrasados), se interpolan huecos
+cortos y se descartan ventanas inválidas. Se detecta un pico de giro y se
+calcula la clase y su confianza. Solo los instrumentos con confianza
+suficiente generan eventos MIDI. La Pi guarda Note On/Off en un archivo
+MIDI, canal 10 de percusión (índice 9). La intensidad depende del pico.
+Mapa General MIDI: hi_hat=42, redoblante=38, tom1=50, tom2=45, crash=49.
+El audio de demo se envía al Mac por UDP 5007 como 3 bytes MIDI crudos
+(no RTP-MIDI). mac_audio.py genera WAV originales y llama a afplay por golpe.
+La inferencia y el entrenamiento están en Pi; Mac solo reproduce audio.
+El puerto MIDI virtual opcional --midi requiere mido, python-rtmidi y ALSA
+sequencer/sintetizador; no hace falta para las pruebas ya realizadas.
+
+4. CAPTURAR MAS DATOS Y MEJORAR EL MODELO (OPCIONAL)
+
+La herramienta Motion Lab usa el gateway serial original, NO el gateway
+neuronal ni el WiFi. Cerrar monitores y controladores anteriores.
+En terminal MAC con ESP-IDF:
+
+cd ~/Downloads/AirDrum_Motion_Lab/stick_c5
+idf.py -p /dev/cu.usbmodem101 flash
+cd ~/Downloads/AirDrum_Motion_Lab/gateway_c6
+idf.py -p /dev/cu.usbmodem11201 flash
+
+En terminal MAC nueva:
+
+cd ~/Downloads/AirDrum_Motion_Lab/host
+source .venv/bin/activate
+python motion_lab.py --port /dev/cu.usbmodem11201
+
+Abrir http://127.0.0.1:8765 en el navegador. Calibrar quieto, seleccionar
+mano, participante y clase; grabar tomas de una sola clase. Usar el mismo
+montaje, postura inicial y técnica; hacer golpes aislados separados ~1 s.
+Agregar tomas de movimientos sin golpe y golpes débiles/fuertes. Procurar
+balancear ventanas y reservar tomas independientes para evaluación.
+Los CSV y JSON quedan en ~/Downloads/AirDrum_Motion_Lab/dataset.
+No usar el modo demo sintético como datos reales. El modelo actual usa RAW,
+no la orientación del dibujo 3D. Cerrar Motion Lab con Ctrl+C.
+Para Mini1 restaurar su C6 NN. Para Mini2/Mini3 restaurar ambos firmwares
+WiFi de sección 2. Si se agregan datos al Mac, copiarlos a Pi cuando el
+hotspot esté activo y reentrenar allí. Desde el Mac:
+
+scp -r ~/Downloads/AirDrum_Motion_Lab/dataset airdrum@10.42.0.1:~/AirDrum_Mini3/
+
+5. RED LOCAL, INTERNET OPCIONAL Y RECUPERACION
+
+Desde Mac, conectado a AirDrum-Lab:
+  ping -c 3 10.42.0.1
+  ssh airdrum@10.42.0.1
+
+Desde Raspberry:
+  nmcli connection show --active
+  ip -4 addr show wlan0
+  ip route
+  sudo ss -lunp | grep ':5005'
+
+Si el puerto 5005 está ocupado, cerrar el otro controlador con quit. Si el
+programa quedó huérfano, identificarlo con pgrep -af 'control.py|live.py'
+y terminar solo el proceso correcto.
+Si C6 no conecta, verificar AP activo, canal 6, antenas, alimentación,
+contraseña y monitor de C6. Reiniciar C6 si no recupera la asociación.
+Si hay HELLO pero no muestras, revisar C5/IMU, usar start y esperar ACK.
+Si no hay predicciones aunque lleguen datos, revisar nn on, stats, el
+modelo, la magnitud del movimiento y las pérdidas de muestras.
+
+Internet: el router suministra Internet por eth0 (192.168.0.12 en la última
+prueba); la Pi comparte por wlan0 (10.42.0.1). Solo se requiere para descargar
+paquetes nuevos. NetworkManager ya configura NAT. Docker bloqueaba FORWARD;
+las reglas temporales ya probaron que corrigen el problema. Si tras reiniciar
+no comparte Internet y existe el script de persistencia anterior:
+
+sudo /usr/local/sbin/airdrum-forward.sh
+sudo iptables -L DOCKER-USER -n -v
+
+Si el script no existe y FORWARD vuelve a DROP, solución temporal probada:
+
+sudo iptables -I FORWARD 1 -i wlan0 -o eth0 -s 10.42.0.0/24 -j ACCEPT
+sudo iptables -I FORWARD 1 -i eth0 -o wlan0 -d 10.42.0.0/24 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+
+No repetir si las reglas ya existen. No vaciar el firewall. La persistencia
+mediante el servicio Docker se debe verificar después de un reinicio.
+La red local funciona sin Internet; no hace falta corregirlo para presentar.
+Para volver a la red WiFi habitual (solo cuando no uses Mini2/Mini3):
+  sudo nmcli connection up netplan-wlan0-DAVID
+Esto corta SSH por el hotspot. Reconectar Mac a la red habitual.
+Para apagar Pi de forma segura, cerrar programas y usar sudo poweroff.
+
+6. LATENCIA Y ERRORES: ESTADO Y LIMITACIONES
+
+Mini1: inferencia en C6 demostrada. Mini2: ACK de LED e IMU, stop/start y
+control automático demostrados, con pérdidas y períodos sin muestras.
+Mini3: entrenamiento terminado en Pi, 99/158 aciertos (~62,7%) en ventanas
+de tomas no vistas. El usuario reportó funcionamiento en vivo con latencia
+y errores; todavía no tenemos medición de latencia extremo a extremo ni
+exactitud en vivo. No confundir confianza softmax con exactitud real.
+
+La latencia no es solo entrenamiento: el detector espera 16 muestras
+posteriores al pico (~66,7 ms a 240 Hz). Los paquetes de 4 muestras añaden
+hasta ~12,5 ms de espera de agrupación antes de la radio, más transporte,
+colas, cálculo y reproducción. El cooldown de 60 muestras (~250 ms) limita
+la separación mínima entre candidatos, no añade 250 ms fijos a cada golpe.
+mac_audio.py abre un proceso afplay por golpe, lo que puede sumar demora y
+variabilidad. infer_ms mide extracción de características e inferencia,
+NO toda la latencia. Los timestamps de C5 y Pi no están sincronizados.
+
+Los errores pueden deberse a datos poco representativos, confusión de
+clases, falsos candidatos del detector, saturación, pérdidas o reinicios de
+ventanas. En reposo no se esperan predicciones continuas. Para diagnosticar,
+probar 10 golpes aislados por clase y anotar etiqueta real y predicción;
+comparar stats (missing y resets) y los resultados con/sin mac_audio.py.
+
+Mejoras futuras: ampliar y balancear dataset; evaluar por tomas/sesiones;
+reducir pérdidas; detector con menos contexto futuro y menor cooldown,
+reentrenando si se cambia la ventana; audio persistente con baja latencia.
+No cambiar umbrales/firmware antes de respaldar la versión funcional.
+Una sola baqueta, ESP-NOW sin cifrado: usar red de laboratorio de confianza.
+
+7. RESUMEN RAPIDO DE CAMBIO DE MINIPROYECTO
+
+Mini1: restaurar C5 Motion Lab y C6 gateway_c6_nn, monitor C6 por USB.
+Mini2: restaurar C5 y C6 Mini2_WiFi, activar AP, ejecutar control.py en Pi.
+Mini3: mismos firmwares de Mini2, cerrar control.py, activar entorno y
+       ejecutar live.py en Pi. mac_audio.py en Mac si quieres sonido.
+Mini3 -> Mini2: quit en live.py, ejecutar control.py. Sin flashear.
+Mini2/Mini3 -> Mini1: cerrar programa Pi, restaurar firmware Mini1.
+
+FIN
