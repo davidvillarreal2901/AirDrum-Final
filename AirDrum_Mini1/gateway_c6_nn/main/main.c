@@ -232,7 +232,9 @@ static void ad_prompt(void) {
            ad_count+1,nn_labels[1+ad_count/2]);
 }
 static void ad_begin_profile(void) {
+    int keep = ad_offset;
     ad_reset_profile();
+    ad_offset = keep;
     memset(&ad_scores,0,sizeof(ad_scores));
     ad_teaching=true;
     ad_waiting=true;
@@ -290,11 +292,15 @@ static void ad_finish_profile(void) {
     ad_scanning=false;
     printf("# PERFIL %s yaw=%+d grados | propuesta=%+d pares=%+d/%+d base=%d/10 ajuste=%d/10 cruzado=%d/10\n",
            good?"ACTIVO":"BASE",ad_offset,ad_angle(i),ad_angle(a),ad_angle(b),before,after,cross);
-    printf("# LISTO | prueba otros golpes. SW2 corto borra el perfil y recalibra.\n");
+    printf("# LISTO | prueba otros golpes. SW2 corto conserva perfil. Para borrar manten 10s y suelta.\n");
 }
 static void ad_profile_tick(TickType_t now) {
     if (!calibrated || cal_active) {
-        if (ad_offset || ad_teaching || ad_scanning) ad_reset_profile();
+        if (ad_teaching || ad_scanning) {
+            int keep = ad_offset;
+            ad_reset_profile();
+            ad_offset = keep;
+        }
         return;
     }
     if (ad_teaching && ad_waiting && (int32_t)(now-ad_when)>=0) {
@@ -416,6 +422,7 @@ static void step_calibration(const float a[3], const float g_raw[3]) {
         reset_window();
         printf("# ZERO CALIBRATED! (qrel=(1,0,0,0) en tu posicion corporal) | bias=(%+.2f,%+.2f,%+.2f) dps\n",
                gyro_bias[0], gyro_bias[1], gyro_bias[2]);
+        printf("# CERO LISTO | perfil=%s yaw=%+d grados\n",ad_offset?"ACTIVO":"BASE",ad_offset);
         blink_calibrated_ok();
     }
 }
@@ -545,6 +552,58 @@ static void gpio_setup(void) {
     gpio_config(&btn_cfg);
 }
 
+
+// AIRDRUM_SW2_10S_V2
+// Keep the active correction across manual zeroing and transient loss of calibration.
+// A stick reboot still calls ad_reset_profile() in the receiver.
+static void ad_sw2_zero(bool erase) {
+    int keep = erase ? 0 : ad_offset;
+    ad_reset_profile();
+    ad_offset = keep;
+    if (erase) printf("# PERFIL BORRADO | nuevo cero sin compensacion\n");
+    calibrated = false;
+    start_calibration(erase ? "SW2 10s" : "SW2 corto");
+}
+
+// Debounce with sampled states. Never wait for release in the radio loop.
+static void ad_sw2_poll(bool pressed, TickType_t now) {
+    static bool raw, stable, armed, announced;
+    static TickType_t changed, down;
+    if (pressed != raw) {
+        raw = pressed;
+        changed = now;
+    }
+    if (raw != stable && (TickType_t)(now-changed) >= pdMS_TO_TICKS(30)) {
+        stable = raw;
+        if (stable) {
+            down = changed;
+            armed = true;
+            announced = false;
+        } else if (armed) {
+            const TickType_t held = changed-down;
+            armed = false;
+            if (held >= pdMS_TO_TICKS(10000)) {
+                ad_sw2_zero(true);
+            } else if (held >= pdMS_TO_TICKS(4000)) {
+                printf("# SW2 cancelado | perfil intacto\n");
+            } else if (held >= pdMS_TO_TICKS(1200)) {
+                if (calibrated && !cal_active) {
+                    reset_window();
+                    ad_begin_profile();
+                } else {
+                    printf("# GUIA primero calibra el cero con SW2 corto.\n");
+                }
+            } else if (held >= pdMS_TO_TICKS(40)) {
+                ad_sw2_zero(false);
+            }
+        }
+    }
+    if (armed && raw && !announced && (TickType_t)(now-down) >= pdMS_TO_TICKS(10000)) {
+        announced = true;
+        printf("# SW2 10s | SUELTA para borrar perfil y calibrar cero\n");
+    }
+}
+
 void app_main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     gpio_setup();
@@ -559,10 +618,7 @@ void app_main(void) {
 
     received_t r;
     uint32_t packets = 0;
-    printf("# PERFIL v1 | SW2 corto: cero. Despues manten SW2 1.5 s y suelta para la guia.\n");
-    bool btn_last = true;
-    TickType_t btn_down = 0;
-    bool btn_armed = false;
+    printf("# PERFIL v2 | SW2 corto cero, 2s guia, 10s borrar perfil. Accion al soltar.\n");
     TickType_t slow_blink = 0;
     bool blink_state = false;
 
@@ -580,29 +636,7 @@ void app_main(void) {
             led_off_tick = 0;
         }
 
-        // Short release = set zero. Long release = guided calibration.
-        bool btn_now = (gpio_get_level(PIN_BTN_CAL) != 0);
-        if (!btn_now && btn_last) {
-            btn_down = now;
-            btn_armed = true;
-        }
-        if (btn_now && !btn_last && btn_armed) {
-            TickType_t held = now-btn_down;
-            btn_armed = false;
-            if (held >= pdMS_TO_TICKS(1200)) {
-                if (calibrated && !cal_active) {
-                    reset_window();
-                    ad_begin_profile();
-                } else {
-                    printf("# GUIA primero calibra el cero con SW2 corto.\n");
-                }
-            } else if (held >= pdMS_TO_TICKS(40)) {
-                ad_reset_profile();
-                calibrated = false;
-                start_calibration("boton SW2/BOOT");
-            }
-        }
-        btn_last = btn_now;
+        ad_sw2_poll(gpio_get_level(PIN_BTN_CAL) == 0, now);
         ad_profile_tick(now);
 
         if (xQueueReceive(queue, &r, pdMS_TO_TICKS(20)) == pdTRUE) {
