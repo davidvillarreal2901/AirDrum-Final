@@ -1,0 +1,31 @@
+{
+  "take_id": "20261216T152431_910879Z",
+  "label": "hi_hat",
+  "participant": "P01",
+  "hand": "derecha",
+  "rows": 21667,
+  "missing": 308,
+  "timing_gaps": 57,
+  "saturated": 757,
+  "markers": 0,
+  "source_mac": "44bd8dcdfbac",
+  "boot_id": 3167621739,
+  "started_utc": "2026-12-16T15:24:31.911311+00:00",
+  "gyro_bias_dps": [
+    0.06717021276595746,
+    0.22906382978723408,
+    -0.26465957446808513
+  ],
+  "reference_quaternion": [
+    0.9930682699754009,
+    -0.09933604667316069,
+    0.06283121039270156,
+    0.0
+  ],
+  "odr_hz": 240,
+  "accel_range_g": 16,
+  "gyro_range_dps": 2000,
+  "reason": "Captura guardada",
+  "ended_utc": "2026-12-16T15:26:05.755818+00:00",
+  "demo": false
+}
